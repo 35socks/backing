@@ -6,6 +6,11 @@
 <title>Cuetrack — automatic click & cue tracks</title>
 <meta name="description" content="Upload a song and get a click track with section cues. Runs entirely in your browser.">
 <meta name="theme-color" content="#0f1115">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Cuetrack">
 <style>
 :root{--bg:#0f1115;--panel:#171a21;--panel2:#1d212a;--line:#2a303c;--text:#e8eaf0;--muted:#8b93a7;--accent:#ff5a36;--accent2:#3ad0a0;--warn:#ffcc4d}
 *{box-sizing:border-box}
@@ -60,6 +65,7 @@ canvas{display:block;width:100%;height:150px;border-radius:10px;background:#1215
 .sec{display:grid;grid-template-columns:28px 64px 1fr 38px;gap:6px;align-items:center}
 .sec .sw{width:28px;height:28px;border-radius:7px;border:0;padding:0;min-height:0}
 .sec button.x{padding:0;min-height:38px}
+.bgrow{display:flex;gap:10px;align-items:flex-start;margin-top:12px;font-size:14px;cursor:pointer}.bgrow input{margin-top:2px;flex:none}
 .hint{font-size:12px;color:var(--muted);margin-top:8px}
 .badge{display:inline-block;font-size:12px;padding:2px 8px;border-radius:20px;background:var(--panel2);border:1px solid var(--line);color:var(--muted)}
 .toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:#000c;border:1px solid var(--line);padding:10px 14px;border-radius:10px;font-size:14px;opacity:0;transition:opacity .2s;pointer-events:none;z-index:9}
@@ -97,6 +103,7 @@ footer{max-width:1100px;margin:0 auto;padding:0 16px 30px;color:var(--muted);fon
         <button id="zoomOut" aria-label="Zoom out">−</button>
         <button id="zoomIn" aria-label="Zoom in">+</button>
       </div>
+      <label class="bgrow"><input type="checkbox" id="bgMode"> <span><b>Background playback</b> <span class="muted">· keeps playing when you lock the screen or switch apps, with lock-screen controls</span></span></label>
       <div class="hint">Tap the waveform to jump · drag to scroll · space bar plays/pauses</div>
     </div>
 
@@ -545,13 +552,14 @@ function resections(){S.sections=detectSections(S.an,{T:60/S.bpm,offset:S.offset
 function toBuffer(arrs){const c=ac(),b=c.createBuffer(arrs.length,arrs[0].length,S.sr);arrs.forEach((a,i)=>b.copyToChannel?b.copyToChannel(a,i):b.getChannelData(i).set(a));return b}
 function songArrays(){return S.vocals&&S.bL?[S.bL,S.bR]:[S.L,S.R]}
 function rebuild(){
-  const wasPlaying=S.playing, songT=curPos()-(S.tracks?S.tracks.pre:0);
+  const wasPlaying=S.playing&&!S.bgMode, songT=curPos()-(S.tracks?S.tracks.pre:0);
   if(wasPlaying)stopNodes();
   S.tracks=renderTracks(cfg(),S.sr,S.L.length);
   S.buf.click=toBuffer([S.tracks.click]);S.buf.cue=toBuffer([S.tracks.cue]);
   if(!S.buf.song||S.buf.songKey!==(S.vocals?"b":"o")){S.buf.song=toBuffer(songArrays());S.buf.songKey=S.vocals?"b":"o"}
-  S.pos=Math.max(0,songT+S.tracks.pre);
+  if(!(S.playing&&S.bgMode))S.pos=Math.max(0,songT+S.tracks.pre);
   if(wasPlaying)startNodes();
+  invalidateMix();
   draw();renderSecs();
 }
 let rbT=0;function changed(){clearTimeout(rbT);rbT=setTimeout(rebuild,90);syncUI();draw()}
@@ -560,8 +568,12 @@ function setupGains(){
   S.gains={song:c.createGain(),click:c.createGain(),cue:c.createGain()};
   for(const k in S.gains)S.gains[k].connect(c.destination);applyVol();
 }
-function applyVol(){if(!S.gains)return;S.gains.song.gain.value=+$("#vSong").value;S.gains.click.gain.value=+$("#vClick").value;S.gains.cue.gain.value=+$("#vCue").value}
-function curPos(){return S.playing?S.posStart+(ac().currentTime-S.ctxStart):S.pos}
+function applyVol(){if(S.gains){S.gains.song.gain.value=+$("#vSong").value;S.gains.click.gain.value=+$("#vClick").value;S.gains.cue.gain.value=+$("#vCue").value}invalidateMix()}
+function curPos(){
+  if(!S.playing)return S.pos;
+  if(S.bgMode)return S.bgStarted?bgA.currentTime+(S.tracks.pre-S.bgPre):S.pos;
+  return S.posStart+(ac().currentTime-S.ctxStart);
+}
 function startNodes(){
   const c=ac();setupGains();
   const now=c.currentTime+0.05, pos=S.pos, pre=S.tracks.pre;
@@ -571,15 +583,96 @@ function startNodes(){
   S.ctxStart=now;S.posStart=pos;S.playing=true;S.lastT=pos;
 }
 function stopNodes(){S.pos=curPos();S.nodes.forEach(n=>{try{n.stop()}catch(e){}});S.nodes=[];S.playing=false}
-function play(){if(!S.tracks)return;const c=ac();if(c.state==="suspended")c.resume();if(S.pos>=S.tracks.total/S.sr-0.05)S.pos=0;startNodes();$("#play").textContent="❚❚ Pause";loop()}
-function stop(){if(S.playing)stopNodes();$("#play").textContent="▶ Play";if(window.speechSynthesis)speechSynthesis.cancel()}
-function seek(outT){const p=S.playing;if(p)stopNodes();S.pos=Math.max(0,Math.min(outT,S.tracks.total/S.sr));if(p)startNodes();draw();updNow()}
+
+// ---------- background playback: a rendered WAV in an <audio> element ----------
+// Web Audio is suspended when iOS backgrounds the page; a media element keeps playing,
+// shows lock-screen controls and ignores the silent switch.
+const bgA=new Audio();bgA.preload="auto";bgA.setAttribute("playsinline","");
+let bgURL=null,mixVer=0,bgVer=-1,bgJob=null,bgT=0,bgOwnPause=false;
+const SILENT="data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=";
+S.bgMode=matchMedia("(pointer:coarse)").matches||/iP(hone|ad|od)|Macintosh.*Mobile/.test(navigator.userAgent);
+S.bgPre=0;S.bgStarted=false;
+function invalidateMix(){mixVer++;if(!S.bgMode||!S.tracks)return;clearTimeout(bgT);bgT=setTimeout(()=>refreshMix(),S.playing?400:900)}
+function renderMix(kind){
+  const tr=S.tracks,n=tr.total,pre=Math.round(tr.pre*S.sr),[sL,sR]=songArrays(),gs=+$("#vSong").value,gc=+$("#vClick").value,gq=+$("#vCue").value;
+  let chs;
+  if(kind==="click"){const m=new Float32Array(n);for(let i=0;i<n;i++)m[i]=tr.click[i]*gc+tr.cue[i]*gq;chs=[m]}
+  else{
+    const L=new Float32Array(n),R=new Float32Array(n);
+    for(let i=0;i<n;i++){
+      const j=i-pre,a=j>=0&&j<sL.length?sL[j]:0,c=j>=0&&j<sR.length?sR[j]:0,k=tr.click[i]*gc+tr.cue[i]*gq;
+      if(kind==="mix"){L[i]=a*gs+k;R[i]=c*gs+k}else if(kind==="split"){L[i]=k;R[i]=(a+c)*0.5*gs}else{L[i]=a*gs;R[i]=c*gs}
+    }
+    chs=[L,R];
+  }
+  let pk=0;for(const c of chs)for(let i=0;i<c.length;i++){const v=Math.abs(c[i]);if(v>pk)pk=v}
+  if(pk>0.99){const s=0.99/pk;for(const c of chs)for(let i=0;i<c.length;i++)c[i]*=s}
+  return chs;
+}
+function loadSrc(url){return new Promise(res=>{const done=()=>{bgA.removeEventListener("loadedmetadata",done);res()};bgA.addEventListener("loadedmetadata",done);bgA.src=url;bgA.load();setTimeout(done,4000)})}
+// Render the current mix and (if playing) swap it in at the same musical position
+function refreshMix(){
+  if(bgJob)return bgJob;
+  bgJob=(async()=>{
+    while(bgVer!==mixVer&&S.tracks){
+      const ver=mixVer,pre=S.tracks.pre;await tick();
+      const url=URL.createObjectURL(new Blob([encodeWav(renderMix("mix"),S.sr)],{type:"audio/wav"}));
+      if(ver!==mixVer){URL.revokeObjectURL(url);continue}
+      const live=S.playing&&S.bgMode&&S.bgStarted, songT=live?bgA.currentTime-S.bgPre:0;
+      const old=bgURL;bgURL=url;bgOwnPause=true;await loadSrc(url);bgOwnPause=false;S.bgPre=pre;bgVer=ver;
+      if(old)URL.revokeObjectURL(old);
+      if(live){bgA.currentTime=Math.max(0,songT+pre);try{await bgA.play()}catch(e){bgFail()}}
+    }
+  })();
+  return bgJob.finally(()=>{bgJob=null});
+}
+async function startBg(){
+  S.playing=true;S.bgStarted=false;S.lastT=S.pos;
+  if(bgVer!==mixVer||!bgURL){
+    // unlock the element inside the tap so iOS allows play() after rendering
+    bgOwnPause=true;bgA.src=SILENT;bgA.play().catch(()=>{});
+    $("#play").textContent="Preparing…";await refreshMix();bgOwnPause=false;
+    if(!S.playing)return;
+  }
+  bgA.currentTime=Math.max(0,S.pos-(S.tracks.pre-S.bgPre));
+  try{await bgA.play();S.bgStarted=true;$("#play").textContent="❚❚ Pause";msState("playing")}catch(e){bgFail()}
+}
+function bgFail(){S.playing=false;S.bgStarted=false;$("#play").textContent="▶ Play";toast("Tap play again to start audio")}
+function stopBg(){if(S.bgStarted)S.pos=curPos();bgOwnPause=true;bgA.pause();bgOwnPause=false;S.playing=false;S.bgStarted=false;msState("paused")}
+bgA.addEventListener("ended",()=>{if(S.bgMode&&S.playing){stop();S.pos=0;draw();updNow()}});
+// paused/played from the lock screen, Control Centre, headphones or a phone call
+bgA.addEventListener("pause",()=>{if(!bgOwnPause&&S.bgMode&&S.playing&&S.bgStarted){S.pos=curPos();S.playing=false;S.bgStarted=false;$("#play").textContent="▶ Play";msState("paused");draw();updNow()}});
+bgA.addEventListener("play",()=>{if(!bgOwnPause&&S.bgMode&&!S.playing&&bgURL&&bgA.src===bgURL){S.playing=true;S.bgStarted=true;$("#play").textContent="❚❚ Pause";msState("playing");loop()}});
+function msMeta(){
+  if(!("mediaSession" in navigator))return;const ms=navigator.mediaSession;
+  try{ms.metadata=new MediaMetadata({title:S.name,artist:`Click track · ${S.bpm} BPM`,album:"Cuetrack",artwork:[{src:"icon-512.png",sizes:"512x512",type:"image/png"}]})}catch(e){}
+  const h={play:()=>play(),pause:()=>stop(),stop:()=>stop(),previoustrack:()=>seek(0),
+    seekbackward:d=>seek(curPos()-(d&&d.seekOffset||10)),seekforward:d=>seek(curPos()+(d&&d.seekOffset||10)),
+    seekto:d=>seek(d.seekTime+(S.bgMode?S.tracks.pre-S.bgPre:0))};
+  for(const k in h)try{ms.setActionHandler(k,h[k])}catch(e){}
+}
+function msState(st){if("mediaSession" in navigator)try{navigator.mediaSession.playbackState=st}catch(e){}}
+
+function play(){
+  if(!S.tracks)return;
+  if(S.pos>=S.tracks.total/S.sr-0.05)S.pos=0;
+  msMeta();
+  if(S.bgMode){startBg().then(()=>S.playing&&loop())}
+  else{const c=ac();if(c.state==="suspended")c.resume();startNodes();$("#play").textContent="❚❚ Pause";msState("playing");loop()}
+}
+function stop(){if(S.playing){S.bgMode?stopBg():stopNodes()}$("#play").textContent="▶ Play";if(window.speechSynthesis)speechSynthesis.cancel()}
+function seek(outT){
+  outT=Math.max(0,Math.min(outT,S.tracks.total/S.sr));
+  if(S.bgMode&&S.playing&&S.bgStarted){bgA.currentTime=Math.max(0,outT-(S.tracks.pre-S.bgPre));S.lastT=outT}
+  else{const p=S.playing&&!S.bgMode;if(p)stopNodes();S.pos=outT;if(p)startNodes()}
+  draw();updNow();
+}
 
 function loop(){
   if(!S.playing)return;
   const pos=curPos(),pre=S.tracks.pre;
-  if(pos>=S.tracks.total/S.sr){stop();S.pos=0;draw();updNow();return}
-  if(S.speak&&window.speechSynthesis)for(const cu of S.tracks.cues){const ct=cu.t+pre;if(ct>S.lastT&&ct<=pos){speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(cu.label);u.rate=1.15;speechSynthesis.speak(u)}}
+  if(!S.bgMode&&pos>=S.tracks.total/S.sr){stop();S.pos=0;draw();updNow();return}
+  if(S.speak&&!document.hidden&&window.speechSynthesis)for(const cu of S.tracks.cues){const ct=cu.t+pre;if(ct>S.lastT&&ct<=pos){speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(cu.label);u.rate=1.15;speechSynthesis.speak(u)}}
   S.lastT=pos;
   const t=pos-pre,v=S.view;if(t>v.start+v.dur*0.85||t<v.start)v.start=t-v.dur*0.15;
   draw();updNow();requestAnimationFrame(loop);
@@ -712,6 +805,8 @@ $("#sound").onchange=()=>{S.sound=$("#sound").value;changed()};
 $("#sub").onchange=()=>{S.sub=+$("#sub").value;changed()};
 $("#countIn").onchange=()=>{S.countIn=+$("#countIn").value;changed()};
 ["#vSong","#vClick","#vCue"].forEach(id=>$(id).oninput=applyVol);
+$("#bgMode").checked=S.bgMode;
+$("#bgMode").onchange=()=>{const was=S.playing;if(was)stop();S.bgMode=$("#bgMode").checked;if(S.bgMode)invalidateMix();else{bgA.pause();}if(was)play()};
 $("#vocals").onchange=async()=>{
   S.vocals=$("#vocals").checked;
   if(S.vocals&&!S.bL){toast("Building backing track…");await tick();const b=await makeBacking(S.L,S.R,S.sr);S.bL=b.L;S.bR=b.R}
@@ -722,19 +817,7 @@ $("#vocals").onchange=async()=>{
 $$("[data-exp]").forEach(b=>b.onclick=async()=>{
   if(!S.tracks)return;const kind=b.dataset.exp;b.disabled=true;const old=b.textContent;b.textContent="Rendering…";await tick();
   try{
-    const tr=S.tracks,n=tr.total,pre=Math.round(tr.pre*S.sr),[sL,sR]=songArrays(),gs=+$("#vSong").value,gc=+$("#vClick").value,gq=+$("#vCue").value;
-    let chs;
-    if(kind==="click"){const m=new Float32Array(n);for(let i=0;i<n;i++)m[i]=tr.click[i]*gc+tr.cue[i]*gq;chs=[m]}
-    else{
-      const L=new Float32Array(n),R=new Float32Array(n);
-      for(let i=0;i<n;i++){
-        const j=i-pre,a=j>=0&&j<sL.length?sL[j]:0,c=j>=0&&j<sR.length?sR[j]:0,k=tr.click[i]*gc+tr.cue[i]*gq;
-        if(kind==="mix"){L[i]=a*gs+k;R[i]=c*gs+k}else if(kind==="split"){L[i]=k;R[i]=(a+c)*0.5*gs}else{L[i]=a*gs;R[i]=c*gs}
-      }
-      chs=[L,R];
-    }
-    let pk=0;for(const c of chs)for(let i=0;i<c.length;i++){const v=Math.abs(c[i]);if(v>pk)pk=v}
-    if(pk>0.99){const s=0.99/pk;for(const c of chs)for(let i=0;i<c.length;i++)c[i]*=s}
+    const kind2=kind,chs=renderMix(kind2);
     const blob=new Blob([encodeWav(chs,S.sr)],{type:"audio/wav"}),url=URL.createObjectURL(blob),a=document.createElement("a");
     const suffix={mix:"click-mix",split:"click-L_song-R",click:"click-only",song:"song"}[kind];
     a.href=url;a.download=`${S.name.replace(/[^\w\- ]+/g,"").trim()||"track"} - ${suffix} ${S.bpm}bpm.wav`;document.body.appendChild(a);a.click();a.remove();
@@ -742,6 +825,7 @@ $$("[data-exp]").forEach(b=>b.onclick=async()=>{
   }catch(e){console.error(e);toast("Export failed: "+e.message)}
   b.disabled=false;b.textContent=old;
 });
+if("serviceWorker" in navigator&&location.protocol==="https:")navigator.serviceWorker.register("sw.js").catch(()=>{});
 </script>
 </body>
 </html>
